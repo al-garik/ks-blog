@@ -10,7 +10,2581 @@
 <atom:link href="https://al-garik.github.io/ks-blog/index.xml" rel="self" type="application/rss+xml"/>
 <description>Articles about R programming, clinical data processing and analysis, and statistical reporting</description>
 <generator>quarto-1.11.9</generator>
-<lastBuildDate>Sun, 08 Nov 2026 21:00:00 GMT</lastBuildDate>
+<lastBuildDate>Sun, 29 Nov 2026 21:00:00 GMT</lastBuildDate>
+<item>
+  <title>Adapter Pattern in R for Clinical Statistics</title>
+  <dc:creator>Vladimir Larchenko</dc:creator>
+  <link>https://al-garik.github.io/ks-blog/posts/2026-11-30-adapters/</link>
+  <description><![CDATA[ 
+
+
+
+
+<div class="quarto-figure quarto-figure-center">
+<figure class="figure">
+<div class="quarto-figure quarto-figure-center">
+<figure class="figure">
+<p><a href="images/post-logo.png" class="lightbox" data-gallery="quarto-lightbox-gallery-1" title="Adapter architecture"><img src="https://al-garik.github.io/ks-blog/posts/2026-11-30-adapters/images/post-logo.png" class="img-fluid quarto-figure quarto-figure-center figure-img" alt="Adapter architecture"></a></p>
+</figure>
+</div>
+<figcaption>Adapter architecture</figcaption>
+</figure>
+</div>
+<section id="introduction" class="level1">
+<h1>Introduction</h1>
+<p>Clinical data carry the same <em>meaning</em> in DB<sup>1</sup> under different names and codes: <code>AGE</code> vs <code>AGEY</code>, <code>TRT01P</code> vs <code>ARMCD</code>, <code>Drug A</code> vs <code>DRUG_A</code>, ISO dates vs SAS like dates <code>02FEB2021</code>. The <strong>Adapter</strong> pattern (Gamma et al., 1994) converts one interface into another <strong>without changing the client</strong> and <strong>without permanently rewriting the source</strong>. Unlike ETL<sup>2</sup>, it <em>presents</em> a logical view while raw tables stay as delivered.</p>
+<p>In R, a practical clinical Adapter is a small functional object bound to a <strong>vendor</strong> (or study): a column map, a <a href="https://cran.r-project.org/package=ksformat">ksformat</a> catalog for decode/display, and optional apply-time parameters. Bind the data once; then call <code>$raw</code>, <code>$get</code>, and <code>$label</code> without re-passing vendor id or the data frame.</p>
+<p>Analysis asks for <code>treatment</code> using <code>$get("treatment")</code> / <code>$as_tbl()</code>, never <code>TRT01P</code>.</p>
+<div class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb1" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb1-1"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">library</span>(dplyr, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">warn.conflicts =</span> <span class="cn" style="color: #8f5902;
+background-color: null;
+font-style: inherit;">FALSE</span>)</span>
+<span id="cb1-2"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">library</span>(purrr)</span>
+<span id="cb1-3"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">library</span>(yaml)</span>
+<span id="cb1-4"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">library</span>(ksformat)</span></code></pre></div></div>
+</div>
+</section>
+<section id="motivation" class="level1">
+<h1>Motivation</h1>
+<p>Without an Adapter, vendor logic leaks into every analysis:</p>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb2" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb2-1"><span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">if</span> (vendor <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">==</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"A"</span>) {</span>
+<span id="cb2-2">  age <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> data<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>AGE</span>
+<span id="cb2-3">} <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">else</span> <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">if</span> (vendor <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">==</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"B"</span>) {</span>
+<span id="cb2-4">  age <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> data<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>AGEY</span>
+<span id="cb2-5">}</span></code></pre></div></div>
+<p>That multiplies across treatment codes, sex, labs, dates, and units.</p>
+<div class="cell" data-fig-width="6.5" data-fig-height="2.2" data-out-width="100%" data-layout-align="default">
+<div class="cell-output-display">
+<div id="adapter-flow">
+<div>
+
+<pre class="mermaid mermaid-js" data-label="adapter-flow">%%{init: {"flowchart": {"rankSpacing": 55, "nodeSpacing": 25, "padding": 8}}}%%
+flowchart LR
+  client[StudyIndependentAnalysis]
+  va[VendorAdapter]
+  map[ColumnMap]
+  fmt[ksformatCatalog]
+  data[BoundData]
+  client --&gt; va
+  va --&gt; map
+  va --&gt; fmt
+  va --&gt; data
+</pre>
+</div>
+</div>
+</div>
+</div>
+<table class="caption-top table">
+<colgroup>
+<col style="width: 50%">
+<col style="width: 50%">
+</colgroup>
+<thead>
+<tr class="header">
+<th>Nearby idea</th>
+<th>Role</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Permanent ETL rename</td>
+<td>Writes a harmonised table; clients still hardcode the <em>new</em> names</td>
+</tr>
+<tr class="even">
+<td>One-off <code>dplyr::rename</code></td>
+<td>Fine for one script; not a shared interface for stats, QC, and TFLs</td>
+</tr>
+<tr class="odd">
+<td>Factory</td>
+<td><em>Creates</em> readers; Adapter <em>normalises access</em> after data exist</td>
+</tr>
+</tbody>
+</table>
+</section>
+<section id="one-adapter-vendor-ksformat" class="level1">
+<h1>One Adapter: vendor + <code>ksformat</code></h1>
+<p>A vendor Adapter holds <code>{vendor, columns, formats, params}</code> and may <strong>bind</strong> a data frame:</p>
+<table class="caption-top table">
+<colgroup>
+<col style="width: 50%">
+<col style="width: 50%">
+</colgroup>
+<thead>
+<tr class="header">
+<th>Method</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>$raw(field)</code></td>
+<td>Physical column as delivered (no transform, no invalue)</td>
+</tr>
+<tr class="even">
+<td><code>$get(field)</code></td>
+<td>Analysis value: transform then invalue if configured — <strong>never</strong> a factor</td>
+</tr>
+<tr class="odd">
+<td><code>$label(field)</code></td>
+<td>Formatted character via ksformat (<code>format</code> or <code>expr</code>) on <code>$get()</code></td>
+</tr>
+<tr class="even">
+<td><code>$bind(data)</code></td>
+<td>Return the same Adapter with data closed over</td>
+</tr>
+</tbody>
+</table>
+<p>Inbound decode uses <code>finput</code> / <code>finputc</code>. Outbound display uses <code>fput</code> / <code>fputc</code> / <code>fputn</code> / <code>fnew_date</code>. Expression labels (<code>.x1</code>, …) are applied inside <code>$label</code> when a field has <code>expr</code>.</p>
+<p>Let’s start.</p>
+<div class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb3" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb3-1"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Clear the format library before registering (hygiene):</span></span>
+<span id="cb3-2"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">fclear</span>()</span></code></pre></div></div>
+<div class="cell-output cell-output-stderr">
+<pre><code>All formats cleared from library.</code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb5" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb5-1"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Helper functions</span></span>
+<span id="cb5-2"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">`</span><span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">%||%</span><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">`</span> <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">function</span>(x, y) <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">if</span> (<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">is.null</span>(x)) y <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">else</span> x</span>
+<span id="cb5-3"></span>
+<span id="cb5-4">creat_umol_to_mgdl <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">function</span>(x) {</span>
+<span id="cb5-5">  <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">round</span>(x <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">/</span> <span class="fl" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">88.4</span>, <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">2</span>)</span>
+<span id="cb5-6">}</span>
+<span id="cb5-7"></span>
+<span id="cb5-8">parse_vendor_date <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">function</span>(x) {</span>
+<span id="cb5-9">  x <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">as.character</span>(x)</span>
+<span id="cb5-10">  out <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">rep</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">as.Date</span>(<span class="cn" style="color: #8f5902;
+background-color: null;
+font-style: inherit;">NA</span>), <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">length</span>(x))</span>
+<span id="cb5-11">  iso <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">grepl</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"^</span><span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">\\</span><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">d{4}-</span><span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">\\</span><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">d{2}-</span><span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">\\</span><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">d{2}"</span>, x)</span>
+<span id="cb5-12">  out[iso] <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">as.Date</span>(x[iso])</span>
+<span id="cb5-13">  sas_like <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">!</span>iso <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">&amp;</span> <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">!</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">is.na</span>(x) <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">&amp;</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">grepl</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"^[0-9]{1,2}[A-Za-z]{3}[0-9]{4}$"</span>, x)</span>
+<span id="cb5-14">  <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">if</span> (<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">any</span>(sas_like)) {</span>
+<span id="cb5-15">    old_loc <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">Sys.getlocale</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"LC_TIME"</span>)</span>
+<span id="cb5-16">    <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">on.exit</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">Sys.setlocale</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"LC_TIME"</span>, old_loc), <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">add =</span> <span class="cn" style="color: #8f5902;
+background-color: null;
+font-style: inherit;">TRUE</span>)</span>
+<span id="cb5-17">    <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">Sys.setlocale</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"LC_TIME"</span>, <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"C"</span>)</span>
+<span id="cb5-18">    out[sas_like] <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">as.Date</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">toupper</span>(x[sas_like]), <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">format =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"%d%b%Y"</span>)</span>
+<span id="cb5-19">  }</span>
+<span id="cb5-20">  out</span>
+<span id="cb5-21">}</span>
+<span id="cb5-22"></span>
+<span id="cb5-23"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Inbound → canonical codes</span></span>
+<span id="cb5-24"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">finput</span>(</span>
+<span id="cb5-25">  <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"Placebo"</span> <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">=</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"PBO"</span>,</span>
+<span id="cb5-26">  <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"Drug A"</span> <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">=</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"DRUG_A"</span>,</span>
+<span id="cb5-27">  <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"None"</span> <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">=</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"NONE"</span>,</span>
+<span id="cb5-28">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">.missing =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"NONE"</span>,</span>
+<span id="cb5-29">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">.other =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"ERROR"</span>,</span>
+<span id="cb5-30">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">name =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"study_a.trt"</span>,</span>
+<span id="cb5-31">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">target_type =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"character"</span>,</span>
+<span id="cb5-32">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">ignore_case =</span> <span class="cn" style="color: #8f5902;
+background-color: null;
+font-style: inherit;">TRUE</span></span>
+<span id="cb5-33">)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>KS Invalue: study_a.trt (nocase)
+Target Type: character 
+Mappings:
+  Placebo =&gt; PBO
+  Drug A =&gt; DRUG_A
+  None =&gt; NONE
+  .missing =&gt; NONE
+  .other =&gt; ERROR</code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb7" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb7-1"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">finput</span>(</span>
+<span id="cb7-2">  <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"PBO"</span> <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">=</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"PBO"</span>,</span>
+<span id="cb7-3">  <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"DRUG_A"</span> <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">=</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"DRUG_A"</span>,</span>
+<span id="cb7-4">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">.missing =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"NONE"</span>,</span>
+<span id="cb7-5">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">.other =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"ERROR"</span>,</span>
+<span id="cb7-6">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">name =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"vendor_b.trt"</span>,</span>
+<span id="cb7-7">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">target_type =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"character"</span>,</span>
+<span id="cb7-8">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">ignore_case =</span> <span class="cn" style="color: #8f5902;
+background-color: null;
+font-style: inherit;">TRUE</span></span>
+<span id="cb7-9">)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>KS Invalue: vendor_b.trt (nocase)
+Target Type: character 
+Mappings:
+  PBO =&gt; PBO
+  DRUG_A =&gt; DRUG_A
+  .missing =&gt; NONE
+  .other =&gt; ERROR</code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb9" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb9-1"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">finput</span>(</span>
+<span id="cb9-2">  <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"F"</span> <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">=</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"F"</span>,</span>
+<span id="cb9-3">  <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"M"</span> <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">=</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"M"</span>,</span>
+<span id="cb9-4">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">.missing =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"U"</span>,</span>
+<span id="cb9-5">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">.other =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"ERROR"</span>,</span>
+<span id="cb9-6">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">name =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"study_a.sex"</span>,</span>
+<span id="cb9-7">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">target_type =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"character"</span>,</span>
+<span id="cb9-8">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">ignore_case =</span> <span class="cn" style="color: #8f5902;
+background-color: null;
+font-style: inherit;">TRUE</span></span>
+<span id="cb9-9">)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>KS Invalue: study_a.sex (nocase)
+Target Type: character 
+Mappings:
+  F =&gt; F
+  M =&gt; M
+  .missing =&gt; U
+  .other =&gt; ERROR</code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb11" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb11-1"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">finput</span>(</span>
+<span id="cb11-2">  <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"F"</span> <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">=</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"F"</span>,</span>
+<span id="cb11-3">  <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"M"</span> <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">=</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"M"</span>,</span>
+<span id="cb11-4">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">.missing =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"U"</span>,</span>
+<span id="cb11-5">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">.other =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"ERROR"</span>,</span>
+<span id="cb11-6">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">name =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"vendor_b.sex"</span>,</span>
+<span id="cb11-7">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">target_type =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"character"</span>,</span>
+<span id="cb11-8">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">ignore_case =</span> <span class="cn" style="color: #8f5902;
+background-color: null;
+font-style: inherit;">TRUE</span></span>
+<span id="cb11-9">)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>KS Invalue: vendor_b.sex (nocase)
+Target Type: character 
+Mappings:
+  F =&gt; F
+  M =&gt; M
+  .missing =&gt; U
+  .other =&gt; ERROR</code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb13" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb13-1"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Shared outbound labels</span></span>
+<span id="cb13-2"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">fnew</span>(</span>
+<span id="cb13-3">  <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"PBO"</span> <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">=</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"Placebo"</span>,</span>
+<span id="cb13-4">  <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"DRUG_A"</span> <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">=</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"Drug A"</span>,</span>
+<span id="cb13-5">  <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"NONE"</span> <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">=</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"Not randomized"</span>,</span>
+<span id="cb13-6">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">name =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"trt_lbl"</span>,</span>
+<span id="cb13-7">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">type =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"character"</span>,</span>
+<span id="cb13-8">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">ignore_case =</span> <span class="cn" style="color: #8f5902;
+background-color: null;
+font-style: inherit;">TRUE</span></span>
+<span id="cb13-9">)</span>
+<span id="cb13-10"></span>
+<span id="cb13-11"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">fnew</span>(</span>
+<span id="cb13-12">  <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"F"</span> <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">=</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"Female"</span>,</span>
+<span id="cb13-13">  <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"M"</span> <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">=</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"Male"</span>,</span>
+<span id="cb13-14">  <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"U"</span> <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">=</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"Unknown"</span>,</span>
+<span id="cb13-15">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">name =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"sex_lbl"</span>,</span>
+<span id="cb13-16">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">type =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"character"</span>,</span>
+<span id="cb13-17">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">ignore_case =</span> <span class="cn" style="color: #8f5902;
+background-color: null;
+font-style: inherit;">TRUE</span></span>
+<span id="cb13-18">)</span>
+<span id="cb13-19"></span>
+<span id="cb13-20"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">fnew_date</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"%Y-%m-%d"</span>, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">name =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"study_a.date"</span>, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">type =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"date"</span>)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>KS Format:study_a.date
+Type: date 
+Pattern: %Y-%m-%d </code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb15" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb15-1"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">fnew_date</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"DATE9."</span>, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">name =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"vendor_b.date"</span>)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>KS Format:vendor_b.date
+Type: date 
+Pattern: %d%b%Y (DATE9.) </code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb17" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb17-1"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">fnew</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"%.2f mg/dL"</span>, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">type =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"numeric"</span>, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">name =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"creat_disp"</span>)</span>
+<span id="cb17-2"></span>
+<span id="cb17-3"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">fnew</span>(</span>
+<span id="cb17-4">  <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"high"</span> <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">=</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"sprintf('[%s] ALT %.0f &gt; threshold %.0f', .x1, .x2, .x3)"</span>,</span>
+<span id="cb17-5">  <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"ok"</span> <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">=</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"sprintf('[%s] ALT %.0f within limit', .x1, .x2)"</span>,</span>
+<span id="cb17-6">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">name =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"lab_note"</span>,</span>
+<span id="cb17-7">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">type =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"character"</span></span>
+<span id="cb17-8">)</span></code></pre></div></div>
+</div>
+<div class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb18" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb18-1"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">#' Vendor-bound adapter: columns + ksformat + optional bound data.</span></span>
+<span id="cb18-2"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">#'</span></span>
+<span id="cb18-3"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">#' @param vendor Vendor / study id (internal; used as `.x1` in expr labels).</span></span>
+<span id="cb18-4"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">#' @param columns Named list: logical → physical column.</span></span>
+<span id="cb18-5"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">#' @param formats Per-field list with optional `invalue`, `format`, `expr`.</span></span>
+<span id="cb18-6"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">#' @param params Apply-time args (e.g. `alt_threshold`).</span></span>
+<span id="cb18-7"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">#' @param transforms Named transforms applied in `$get` only (before invalue).</span></span>
+<span id="cb18-8"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">#' @param data Optional data frame to bind at construction.</span></span>
+<span id="cb18-9"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">#' @return List with `$raw`, `$get`, `$label`, `$bind`, `$as_tbl`.</span></span>
+<span id="cb18-10">make_vendor_adapter <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">function</span>(</span>
+<span id="cb18-11">  vendor,</span>
+<span id="cb18-12">  columns,</span>
+<span id="cb18-13">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">formats =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(),</span>
+<span id="cb18-14">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">params =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(),</span>
+<span id="cb18-15">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">transforms =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(),</span>
+<span id="cb18-16">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">data =</span> <span class="cn" style="color: #8f5902;
+background-color: null;
+font-style: inherit;">NULL</span></span>
+<span id="cb18-17">) {</span>
+<span id="cb18-18">  <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">stopifnot</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">is.character</span>(vendor), <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">length</span>(vendor) <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">==</span> <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">1</span>L)</span>
+<span id="cb18-19">  <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">stopifnot</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">length</span>(columns) <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">&gt;</span> <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">0</span>L, <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">!</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">is.null</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">names</span>(columns)))</span>
+<span id="cb18-20"></span>
+<span id="cb18-21">  bound_data <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> data</span>
+<span id="cb18-22"></span>
+<span id="cb18-23">  resolve_data <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">function</span>(data) {</span>
+<span id="cb18-24">    <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">if</span> (<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">!</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">is.null</span>(data)) {</span>
+<span id="cb18-25">      <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">return</span>(data)</span>
+<span id="cb18-26">    }</span>
+<span id="cb18-27">    <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">if</span> (<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">!</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">is.null</span>(bound_data)) {</span>
+<span id="cb18-28">      <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">return</span>(bound_data)</span>
+<span id="cb18-29">    }</span>
+<span id="cb18-30">    <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">stop</span>(</span>
+<span id="cb18-31">      <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"No data bound; pass data= or call $bind(data) first."</span>,</span>
+<span id="cb18-32">      <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">call. =</span> <span class="cn" style="color: #8f5902;
+background-color: null;
+font-style: inherit;">FALSE</span></span>
+<span id="cb18-33">    )</span>
+<span id="cb18-34">  }</span>
+<span id="cb18-35"></span>
+<span id="cb18-36">  pick <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">function</span>(field, data) {</span>
+<span id="cb18-37">    <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">if</span> (<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">!</span>field <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">%in%</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">names</span>(columns)) {</span>
+<span id="cb18-38">      <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">stop</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">sprintf</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"Unknown logical field '%s'."</span>, field), <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">call. =</span> <span class="cn" style="color: #8f5902;
+background-color: null;
+font-style: inherit;">FALSE</span>)</span>
+<span id="cb18-39">    }</span>
+<span id="cb18-40">    col <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> columns[[field]]</span>
+<span id="cb18-41">    <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">if</span> (<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">!</span>col <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">%in%</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">names</span>(data)) {</span>
+<span id="cb18-42">      <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">stop</span>(</span>
+<span id="cb18-43">        <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">sprintf</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"Physical column '%s' for '%s' not found."</span>, col, field),</span>
+<span id="cb18-44">        <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">call. =</span> <span class="cn" style="color: #8f5902;
+background-color: null;
+font-style: inherit;">FALSE</span></span>
+<span id="cb18-45">      )</span>
+<span id="cb18-46">    }</span>
+<span id="cb18-47">    data[[col]]</span>
+<span id="cb18-48">  }</span>
+<span id="cb18-49"></span>
+<span id="cb18-50">  raw_one <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">function</span>(field, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">data =</span> <span class="cn" style="color: #8f5902;
+background-color: null;
+font-style: inherit;">NULL</span>) {</span>
+<span id="cb18-51">    <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">pick</span>(field, <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">resolve_data</span>(data))</span>
+<span id="cb18-52">  }</span>
+<span id="cb18-53"></span>
+<span id="cb18-54">  get_one <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">function</span>(field, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">data =</span> <span class="cn" style="color: #8f5902;
+background-color: null;
+font-style: inherit;">NULL</span>) {</span>
+<span id="cb18-55">    data <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">resolve_data</span>(data)</span>
+<span id="cb18-56">    x <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">pick</span>(field, data)</span>
+<span id="cb18-57">    <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">if</span> (<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">!</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">is.null</span>(transforms[[field]])) {</span>
+<span id="cb18-58">      x <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> transforms[[field]](x)</span>
+<span id="cb18-59">    }</span>
+<span id="cb18-60">    inv <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> formats[[field]]<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>invalue</span>
+<span id="cb18-61">    <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">if</span> (<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">!</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">is.null</span>(inv)) {</span>
+<span id="cb18-62">      x <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">finputc</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">as.character</span>(x), inv)</span>
+<span id="cb18-63">    }</span>
+<span id="cb18-64">    x</span>
+<span id="cb18-65">  }</span>
+<span id="cb18-66"></span>
+<span id="cb18-67">  label_one <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">function</span>(field, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">data =</span> <span class="cn" style="color: #8f5902;
+background-color: null;
+font-style: inherit;">NULL</span>) {</span>
+<span id="cb18-68">    data <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">resolve_data</span>(data)</span>
+<span id="cb18-69">    spec <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> formats[[field]] <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">%||%</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>()</span>
+<span id="cb18-70"></span>
+<span id="cb18-71">    <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">if</span> (<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">!</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">is.null</span>(spec<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>expr)) {</span>
+<span id="cb18-72">      flag <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">as.character</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">raw_one</span>(field, data))</span>
+<span id="cb18-73">      thr <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> params<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>alt_threshold <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">%||%</span> <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">40</span></span>
+<span id="cb18-74">      alt <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">raw_one</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"alt"</span>, data)</span>
+<span id="cb18-75">      <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">return</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">fput</span>(flag, spec<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>expr, vendor, alt, thr))</span>
+<span id="cb18-76">    }</span>
+<span id="cb18-77"></span>
+<span id="cb18-78">    x <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">get_one</span>(field, data)</span>
+<span id="cb18-79">    fmt <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> spec<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>format</span>
+<span id="cb18-80">    <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">if</span> (<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">is.null</span>(fmt)) {</span>
+<span id="cb18-81">      <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">return</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">as.character</span>(x))</span>
+<span id="cb18-82">    }</span>
+<span id="cb18-83">    <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">fput</span>(x, fmt)</span>
+<span id="cb18-84">  }</span>
+<span id="cb18-85"></span>
+<span id="cb18-86">  as_tbl_one <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">function</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">fields =</span> <span class="cn" style="color: #8f5902;
+background-color: null;
+font-style: inherit;">NULL</span>, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">data =</span> <span class="cn" style="color: #8f5902;
+background-color: null;
+font-style: inherit;">NULL</span>) {</span>
+<span id="cb18-87">    data <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">resolve_data</span>(data)</span>
+<span id="cb18-88">    <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">if</span> (<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">is.null</span>(fields)) {</span>
+<span id="cb18-89">      fields <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">names</span>(columns)</span>
+<span id="cb18-90">    }</span>
+<span id="cb18-91">    cols <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> purrr<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">::</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">map</span>(fields, <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">function</span>(nm) <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">get_one</span>(nm, data))</span>
+<span id="cb18-92">    <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">names</span>(cols) <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> fields</span>
+<span id="cb18-93">    dplyr<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">::</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">as_tibble</span>(cols)</span>
+<span id="cb18-94">  }</span>
+<span id="cb18-95"></span>
+<span id="cb18-96">  <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(</span>
+<span id="cb18-97">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">vendor =</span> vendor,</span>
+<span id="cb18-98">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">data =</span> <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">function</span>() bound_data,</span>
+<span id="cb18-99">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">raw =</span> raw_one,</span>
+<span id="cb18-100">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">get =</span> get_one,</span>
+<span id="cb18-101">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">label =</span> label_one,</span>
+<span id="cb18-102">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">bind =</span> <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">function</span>(data) {</span>
+<span id="cb18-103">      <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">make_vendor_adapter</span>(</span>
+<span id="cb18-104">        <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">vendor =</span> vendor,</span>
+<span id="cb18-105">        <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">columns =</span> columns,</span>
+<span id="cb18-106">        <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">formats =</span> formats,</span>
+<span id="cb18-107">        <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">params =</span> params,</span>
+<span id="cb18-108">        <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">transforms =</span> transforms,</span>
+<span id="cb18-109">        <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">data =</span> data</span>
+<span id="cb18-110">      )</span>
+<span id="cb18-111">    },</span>
+<span id="cb18-112">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">names =</span> <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">function</span>() <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">names</span>(columns),</span>
+<span id="cb18-113">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">as_tbl =</span> as_tbl_one</span>
+<span id="cb18-114">  )</span>
+<span id="cb18-115">}</span></code></pre></div></div>
+</div>
+</section>
+<section id="worked-example-two-vendors-one-analysis" class="level1">
+<h1>Worked example: two vendors, one analysis</h1>
+<table class="caption-top table">
+<colgroup>
+<col style="width: 33%">
+<col style="width: 33%">
+<col style="width: 33%">
+</colgroup>
+<thead>
+<tr class="header">
+<th>Logical</th>
+<th>Study A</th>
+<th>Vendor B</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>subject_id</code></td>
+<td><code>USUBJID</code></td>
+<td><code>SUBJECT</code></td>
+</tr>
+<tr class="even">
+<td><code>treatment</code></td>
+<td><code>TRT01P</code> (<code>Drug A</code> / <code>Placebo</code>)</td>
+<td><code>ARMCD</code> (<code>DRUG_A</code> / <code>PBO</code>)</td>
+</tr>
+<tr class="odd">
+<td><code>age</code> / <code>sex</code></td>
+<td><code>AGE</code> / <code>SEX</code></td>
+<td><code>AGEY</code> / <code>GENDER</code></td>
+</tr>
+<tr class="even">
+<td><code>alt</code></td>
+<td><code>ALT</code></td>
+<td><code>ALT_U</code></td>
+</tr>
+<tr class="odd">
+<td><code>creat</code></td>
+<td><code>CREAT</code> (mg/dL)</td>
+<td><code>CREAT_UMOL</code> (µmol/L → mg/dL in <code>$get</code>)</td>
+</tr>
+<tr class="even">
+<td><code>start_date</code></td>
+<td><code>RFSTDTC</code> (Date)</td>
+<td><code>START_DT</code> (<code>10JAN2025</code> → Date in <code>$get</code>)</td>
+</tr>
+</tbody>
+</table>
+<div class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb19" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb19-1">study_a <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">tibble</span>(</span>
+<span id="cb19-2">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">USUBJID =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">rep</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">c</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"P001"</span>, <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"P002"</span>, <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"P003"</span>), <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">each =</span> <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">2</span>),</span>
+<span id="cb19-3">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">AGE =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">rep</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">c</span>(<span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">52</span>L, <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">61</span>L, <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">47</span>L), <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">each =</span> <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">2</span>),</span>
+<span id="cb19-4">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">SEX =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">rep</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">c</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"F"</span>, <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"M"</span>, <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"F"</span>), <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">each =</span> <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">2</span>),</span>
+<span id="cb19-5">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">TRT01P =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">rep</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">c</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"Drug A"</span>, <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"Placebo"</span>, <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"Drug A"</span>), <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">each =</span> <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">2</span>),</span>
+<span id="cb19-6">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">RFSTDTC =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">rep</span>(</span>
+<span id="cb19-7">    <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">as.Date</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">c</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"2025-01-10"</span>, <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"2025-01-12"</span>, <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"2025-02-01"</span>)),</span>
+<span id="cb19-8">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">each =</span> <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">2</span></span>
+<span id="cb19-9">  ),</span>
+<span id="cb19-10">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">AVISIT =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">rep</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">c</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"Baseline"</span>, <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"Week 4"</span>), <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">times =</span> <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">3</span>),</span>
+<span id="cb19-11">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">ALT =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">c</span>(<span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">28</span>, <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">62</span>, <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">22</span>, <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">24</span>, <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">35</span>, <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">38</span>),</span>
+<span id="cb19-12">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">CREAT =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">c</span>(<span class="fl" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">0.9</span>, <span class="fl" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">0.95</span>, <span class="fl" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">1.1</span>, <span class="fl" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">1.05</span>, <span class="fl" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">0.8</span>, <span class="fl" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">0.82</span>)</span>
+<span id="cb19-13">) <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">|&gt;</span></span>
+<span id="cb19-14">  <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">mutate</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">LAB_FLAG =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">if_else</span>(ALT <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">&gt;</span> <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">40</span>, <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"high"</span>, <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"ok"</span>))</span>
+<span id="cb19-15"></span>
+<span id="cb19-16">study_b <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">tibble</span>(</span>
+<span id="cb19-17">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">SUBJECT =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">rep</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">c</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"P001"</span>, <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"P002"</span>, <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"P003"</span>), <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">each =</span> <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">2</span>),</span>
+<span id="cb19-18">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">AGEY =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">rep</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">c</span>(<span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">52</span>L, <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">61</span>L, <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">47</span>L), <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">each =</span> <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">2</span>),</span>
+<span id="cb19-19">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">GENDER =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">rep</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">c</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"F"</span>, <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"M"</span>, <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"F"</span>), <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">each =</span> <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">2</span>),</span>
+<span id="cb19-20">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">ARMCD =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">rep</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">c</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"DRUG_A"</span>, <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"PBO"</span>, <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"DRUG_A"</span>), <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">each =</span> <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">2</span>),</span>
+<span id="cb19-21">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">START_DT =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">rep</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">c</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"10JAN2025"</span>, <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"12JAN2025"</span>, <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"01FEB2025"</span>), <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">each =</span> <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">2</span>),</span>
+<span id="cb19-22">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">VISIT_NAME =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">rep</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">c</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"Baseline"</span>, <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"Week 4"</span>), <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">times =</span> <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">3</span>),</span>
+<span id="cb19-23">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">ALT_U =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">c</span>(<span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">28</span>, <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">62</span>, <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">22</span>, <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">24</span>, <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">35</span>, <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">38</span>),</span>
+<span id="cb19-24">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">CREAT_UMOL =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">c</span>(<span class="fl" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">79.6</span>, <span class="fl" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">84.0</span>, <span class="fl" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">97.2</span>, <span class="fl" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">92.8</span>, <span class="fl" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">70.7</span>, <span class="fl" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">72.5</span>)</span>
+<span id="cb19-25">) <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">|&gt;</span></span>
+<span id="cb19-26">  <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">mutate</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">LAB_FLAG =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">if_else</span>(ALT_U <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">&gt;</span> <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">40</span>, <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"high"</span>, <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"ok"</span>))</span>
+<span id="cb19-27"></span>
+<span id="cb19-28">study_a_subj <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> study_a <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">|&gt;</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">distinct</span>(USUBJID, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">.keep_all =</span> <span class="cn" style="color: #8f5902;
+background-color: null;
+font-style: inherit;">TRUE</span>)</span>
+<span id="cb19-29">study_b_subj <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> study_b <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">|&gt;</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">distinct</span>(SUBJECT, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">.keep_all =</span> <span class="cn" style="color: #8f5902;
+background-color: null;
+font-style: inherit;">TRUE</span>)</span></code></pre></div></div>
+</div>
+<p>Data can be passed at construction (<code>data=</code>) or bound later with <code>$bind()</code>. Both approaches are shown below.</p>
+<p>Bind data once, then work without re-passing vendor or data:</p>
+<div class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb20" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb20-1"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Bind using data=</span></span>
+<span id="cb20-2">bound_a <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">make_vendor_adapter</span>(</span>
+<span id="cb20-3">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">vendor =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"study_a"</span>,</span>
+<span id="cb20-4">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">columns =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(</span>
+<span id="cb20-5">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">subject_id =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"USUBJID"</span>,</span>
+<span id="cb20-6">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">treatment =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"TRT01P"</span>,</span>
+<span id="cb20-7">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">age =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"AGE"</span>,</span>
+<span id="cb20-8">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">sex =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"SEX"</span>,</span>
+<span id="cb20-9">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">start_date =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"RFSTDTC"</span>,</span>
+<span id="cb20-10">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">creat =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"CREAT"</span>,</span>
+<span id="cb20-11">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">alt =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"ALT"</span>,</span>
+<span id="cb20-12">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">lab_flag =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"LAB_FLAG"</span></span>
+<span id="cb20-13">  ),</span>
+<span id="cb20-14">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">formats =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(</span>
+<span id="cb20-15">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">treatment =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">invalue =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"study_a.trt"</span>, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">format =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"trt_lbl"</span>),</span>
+<span id="cb20-16">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">sex =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">invalue =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"study_a.sex"</span>, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">format =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"sex_lbl"</span>),</span>
+<span id="cb20-17">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">start_date =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">format =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"study_a.date"</span>),</span>
+<span id="cb20-18">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">creat =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">format =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"creat_disp"</span>),</span>
+<span id="cb20-19">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">lab_flag =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">expr =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"lab_note"</span>)</span>
+<span id="cb20-20">  ),</span>
+<span id="cb20-21">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">params =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">alt_threshold =</span> <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">40</span>),</span>
+<span id="cb20-22">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">data =</span> study_a_subj</span>
+<span id="cb20-23">)</span>
+<span id="cb20-24"></span>
+<span id="cb20-25"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Bind using $bind()</span></span>
+<span id="cb20-26">bound_b <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">make_vendor_adapter</span>(</span>
+<span id="cb20-27">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">vendor =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"vendor_b"</span>,</span>
+<span id="cb20-28">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">columns =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(</span>
+<span id="cb20-29">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">subject_id =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"SUBJECT"</span>,</span>
+<span id="cb20-30">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">treatment =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"ARMCD"</span>,</span>
+<span id="cb20-31">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">age =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"AGEY"</span>,</span>
+<span id="cb20-32">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">sex =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"GENDER"</span>,</span>
+<span id="cb20-33">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">start_date =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"START_DT"</span>,</span>
+<span id="cb20-34">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">creat =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"CREAT_UMOL"</span>,</span>
+<span id="cb20-35">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">alt =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"ALT_U"</span>,</span>
+<span id="cb20-36">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">lab_flag =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"LAB_FLAG"</span></span>
+<span id="cb20-37">  ),</span>
+<span id="cb20-38">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">formats =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(</span>
+<span id="cb20-39">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">treatment =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">invalue =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"vendor_b.trt"</span>, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">format =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"trt_lbl"</span>),</span>
+<span id="cb20-40">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">sex =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">invalue =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"vendor_b.sex"</span>, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">format =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"sex_lbl"</span>),</span>
+<span id="cb20-41">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">start_date =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">format =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"vendor_b.date"</span>),</span>
+<span id="cb20-42">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">creat =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">format =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"creat_disp"</span>),</span>
+<span id="cb20-43">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">lab_flag =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">expr =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"lab_note"</span>)</span>
+<span id="cb20-44">  ),</span>
+<span id="cb20-45">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">params =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">alt_threshold =</span> <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">40</span>),</span>
+<span id="cb20-46">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">transforms =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(</span>
+<span id="cb20-47">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">start_date =</span> parse_vendor_date,</span>
+<span id="cb20-48">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">creat =</span> creat_umol_to_mgdl</span>
+<span id="cb20-49">  )</span>
+<span id="cb20-50">)<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">bind</span>(study_b_subj)</span></code></pre></div></div>
+</div>
+<p>Simple usage examples:</p>
+<div class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb21" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb21-1"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># raw = as delivered; get = transformed / decoded; label = display text</span></span>
+<span id="cb21-2">bound_a<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">raw</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"treatment"</span>)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>[1] "Drug A"  "Placebo" "Drug A" </code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb23" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb23-1">bound_a<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">get</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"treatment"</span>)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>[1] "DRUG_A" "PBO"    "DRUG_A"</code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb25" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb25-1">bound_b<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">get</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"treatment"</span>)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>[1] "DRUG_A" "PBO"    "DRUG_A"</code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb27" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb27-1">bound_a<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">label</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"treatment"</span>)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>[1] "Drug A"  "Placebo" "Drug A" </code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb29" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb29-1">bound_b<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">label</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"sex"</span>)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>[1] "Female" "Male"   "Female"</code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb31" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb31-1">bound_a<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">raw</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"start_date"</span>)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>[1] "2025-01-10" "2025-01-12" "2025-02-01"</code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb33" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb33-1">bound_b<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">raw</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"start_date"</span>)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>[1] "10JAN2025" "12JAN2025" "01FEB2025"</code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb35" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb35-1">bound_a<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">get</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"start_date"</span>)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>[1] "2025-01-10" "2025-01-12" "2025-02-01"</code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb37" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb37-1">bound_b<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">get</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"start_date"</span>)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>[1] "2025-01-10" "2025-01-12" "2025-02-01"</code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb39" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb39-1">bound_a<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">label</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"start_date"</span>)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>[1] "2025-01-10" "2025-01-12" "2025-02-01"</code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb41" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb41-1">bound_b<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">label</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"start_date"</span>)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>[1] "10JAN2025" "12JAN2025" "01FEB2025"</code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb43" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb43-1">bound_a<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">raw</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"creat"</span>)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>[1] 0.9 1.1 0.8</code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb45" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb45-1">bound_b<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">raw</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"creat"</span>)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>[1] 79.6 97.2 70.7</code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb47" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb47-1">bound_a<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">get</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"creat"</span>)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>[1] 0.9 1.1 0.8</code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb49" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb49-1">bound_b<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">get</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"creat"</span>)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>[1] 0.9 1.1 0.8</code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb51" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb51-1">bound_a<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">label</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"creat"</span>)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>[1] "0.90 mg/dL" "1.10 mg/dL" "0.80 mg/dL"</code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb53" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb53-1">bound_b<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">label</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"creat"</span>)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>[1] "0.90 mg/dL" "1.10 mg/dL" "0.80 mg/dL"</code></pre>
+</div>
+</div>
+<p>Study-independent demography uses only the bound Adapter:</p>
+<div class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb55" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb55-1">summarise_demog <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">function</span>(adapter) {</span>
+<span id="cb55-2">  adapter<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">as_tbl</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">fields =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">c</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"subject_id"</span>, <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"treatment"</span>, <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"age"</span>, <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"sex"</span>)) <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">|&gt;</span></span>
+<span id="cb55-3">    <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">distinct</span>(subject_id, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">.keep_all =</span> <span class="cn" style="color: #8f5902;
+background-color: null;
+font-style: inherit;">TRUE</span>) <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">|&gt;</span></span>
+<span id="cb55-4">    <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">group_by</span>(treatment, sex) <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">|&gt;</span></span>
+<span id="cb55-5">    <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">summarise</span>(</span>
+<span id="cb55-6">      <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">n =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">n</span>(),</span>
+<span id="cb55-7">      <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">mean_age =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">mean</span>(age, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">na.rm =</span> <span class="cn" style="color: #8f5902;
+background-color: null;
+font-style: inherit;">TRUE</span>),</span>
+<span id="cb55-8">      <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">.groups =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"drop"</span></span>
+<span id="cb55-9">    ) <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">|&gt;</span></span>
+<span id="cb55-10">    <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">arrange</span>(treatment, sex)</span>
+<span id="cb55-11">}</span>
+<span id="cb55-12"></span>
+<span id="cb55-13">demog_a <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">summarise_demog</span>(bound_a)</span>
+<span id="cb55-14">demog_b <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">summarise_demog</span>(bound_b)</span>
+<span id="cb55-15">demog_a</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code># A tibble: 2 × 4
+  treatment sex       n mean_age
+  &lt;chr&gt;     &lt;chr&gt; &lt;int&gt;    &lt;dbl&gt;
+1 DRUG_A    F         2     49.5
+2 PBO       M         1     61  </code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb57" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb57-1">demog_b</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code># A tibble: 2 × 4
+  treatment sex       n mean_age
+  &lt;chr&gt;     &lt;chr&gt; &lt;int&gt;    &lt;dbl&gt;
+1 DRUG_A    F         2     49.5
+2 PBO       M         1     61  </code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb59" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb59-1"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">identical</span>(demog_a, demog_b)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>[1] TRUE</code></pre>
+</div>
+</div>
+<section id="formats-with-parameters" class="level2">
+<h2 class="anchored" data-anchor-id="formats-with-parameters">Formats with parameters</h2>
+<p><code>$label("lab_flag")</code> applies the shared <code>lab_note</code> expression format. Vendor id and threshold come from the Adapter; ALT from bound data:</p>
+<div class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb61" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb61-1">bound_a_labs <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> bound_a<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">bind</span>(study_a)</span>
+<span id="cb61-2">bound_b_labs <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> bound_b<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">bind</span>(study_b)</span>
+<span id="cb61-3"></span>
+<span id="cb61-4"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">tibble</span>(</span>
+<span id="cb61-5">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">note_a =</span> bound_a_labs<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">label</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"lab_flag"</span>)[<span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">1</span><span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">:</span><span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">2</span>],</span>
+<span id="cb61-6">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">note_b =</span> bound_b_labs<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">label</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"lab_flag"</span>)[<span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">1</span><span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">:</span><span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">2</span>]</span>
+<span id="cb61-7">)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code># A tibble: 2 × 2
+  note_a                          note_b                          
+  &lt;chr&gt;                           &lt;chr&gt;                           
+1 [study_a] ALT 28 within limit   [vendor_b] ALT 28 within limit  
+2 [study_a] ALT 62 &gt; threshold 40 [vendor_b] ALT 62 &gt; threshold 40</code></pre>
+</div>
+</div>
+</section>
+<section id="metadata-driven-construction" class="level2">
+<h2 class="anchored" data-anchor-id="metadata-driven-construction">Metadata-driven construction</h2>
+<p>YAML specification describes physical columns and <code>ksformat</code> names; bind data afterwards:</p>
+<div class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb63" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb63-1">transform_registry <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(</span>
+<span id="cb63-2">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">creat_umol_to_mgdl =</span> creat_umol_to_mgdl,</span>
+<span id="cb63-3">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">parse_vendor_date =</span> parse_vendor_date</span>
+<span id="cb63-4">)</span>
+<span id="cb63-5"></span>
+<span id="cb63-6"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">#' Build a vendor adapter from a YAML / list specification.</span></span>
+<span id="cb63-7"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">#'</span></span>
+<span id="cb63-8"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">#' @param spec List with `vendor`, `fields`, optional `params`.</span></span>
+<span id="cb63-9"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">#' @param registry Named list of transform functions.</span></span>
+<span id="cb63-10">vendor_adapter_from_spec <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">function</span>(spec, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">registry =</span> transform_registry) {</span>
+<span id="cb63-11">  columns <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> purrr<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">::</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">map</span>(spec<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>fields, <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"column"</span>)</span>
+<span id="cb63-12">  formats <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> purrr<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">::</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">compact</span>(purrr<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">::</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">imap</span>(spec<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>fields, <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">function</span>(entry, nm) {</span>
+<span id="cb63-13">    out <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>()</span>
+<span id="cb63-14">    <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">if</span> (<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">!</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">is.null</span>(entry<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>invalue)) out<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>invalue <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> entry<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>invalue</span>
+<span id="cb63-15">    <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">if</span> (<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">!</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">is.null</span>(entry<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>format)) out<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>format <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> entry<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>format</span>
+<span id="cb63-16">    <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">if</span> (<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">!</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">is.null</span>(entry<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>expr)) out<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>expr <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> entry<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>expr</span>
+<span id="cb63-17">    <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">if</span> (<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">length</span>(out) <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">==</span> <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">0</span>L) <span class="cn" style="color: #8f5902;
+background-color: null;
+font-style: inherit;">NULL</span> <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">else</span> out</span>
+<span id="cb63-18">  }))</span>
+<span id="cb63-19"></span>
+<span id="cb63-20">  transforms <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>()</span>
+<span id="cb63-21">  <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">for</span> (nm <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">in</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">names</span>(spec<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>fields)) {</span>
+<span id="cb63-22">    tr_name <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> spec<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>fields[[nm]]<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>transform</span>
+<span id="cb63-23">    <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">if</span> (<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">!</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">is.null</span>(tr_name) <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">&amp;&amp;</span> tr_name <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">!=</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"identity"</span>) {</span>
+<span id="cb63-24">      transforms[[nm]] <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> registry[[tr_name]]</span>
+<span id="cb63-25">      <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">if</span> (<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">is.null</span>(transforms[[nm]])) {</span>
+<span id="cb63-26">        <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">stop</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">sprintf</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"Unknown transform '%s'."</span>, tr_name), <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">call. =</span> <span class="cn" style="color: #8f5902;
+background-color: null;
+font-style: inherit;">FALSE</span>)</span>
+<span id="cb63-27">      }</span>
+<span id="cb63-28">    }</span>
+<span id="cb63-29">  }</span>
+<span id="cb63-30"></span>
+<span id="cb63-31">  <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">make_vendor_adapter</span>(</span>
+<span id="cb63-32">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">vendor =</span> spec<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>vendor,</span>
+<span id="cb63-33">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">columns =</span> columns,</span>
+<span id="cb63-34">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">formats =</span> formats,</span>
+<span id="cb63-35">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">params =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">as.list</span>(spec<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>params <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">%||%</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>()),</span>
+<span id="cb63-36">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">transforms =</span> transforms</span>
+<span id="cb63-37">  )</span>
+<span id="cb63-38">}</span>
+<span id="cb63-39"></span>
+<span id="cb63-40">spec_vendor_b <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> yaml<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">::</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">yaml.load</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"</span></span>
+<span id="cb63-41"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">vendor: vendor_b</span></span>
+<span id="cb63-42"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">params:</span></span>
+<span id="cb63-43"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">  alt_threshold: 40</span></span>
+<span id="cb63-44"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">fields:</span></span>
+<span id="cb63-45"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">  subject_id: {column: SUBJECT}</span></span>
+<span id="cb63-46"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">  treatment: {column: ARMCD, invalue: vendor_b.trt, format: trt_lbl}</span></span>
+<span id="cb63-47"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">  age: {column: AGEY}</span></span>
+<span id="cb63-48"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">  sex: {column: GENDER, invalue: vendor_b.sex, format: sex_lbl}</span></span>
+<span id="cb63-49"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">  start_date:</span></span>
+<span id="cb63-50"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">    column: START_DT</span></span>
+<span id="cb63-51"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">    transform: parse_vendor_date</span></span>
+<span id="cb63-52"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">    format: vendor_b.date</span></span>
+<span id="cb63-53"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">  creat:</span></span>
+<span id="cb63-54"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">    column: CREAT_UMOL</span></span>
+<span id="cb63-55"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">    transform: creat_umol_to_mgdl</span></span>
+<span id="cb63-56"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">    format: creat_disp</span></span>
+<span id="cb63-57"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">  alt: {column: ALT_U}</span></span>
+<span id="cb63-58"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">  lab_flag: {column: LAB_FLAG, expr: lab_note}</span></span>
+<span id="cb63-59"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"</span>)</span>
+<span id="cb63-60"></span>
+<span id="cb63-61">bound_b_meta <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">vendor_adapter_from_spec</span>(spec_vendor_b)<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">bind</span>(study_b_subj)</span>
+<span id="cb63-62"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">identical</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">summarise_demog</span>(bound_b_meta), demog_b)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>[1] TRUE</code></pre>
+</div>
+</div>
+</section>
+</section>
+<section id="when-not-to-use-adapter" class="level1">
+<h1>When not to use Adapter</h1>
+<ul>
+<li>Single fixed ADaM delivery with stable names — plain <code>dplyr</code>.</li>
+<li>Harmonisation already done in ETL — do not wrap the same rename again.</li>
+<li>One-off renames with a single consumer — <code>rename()</code> is clearer.</li>
+<li>Prefer a vendor Adapter when <strong>several clients</strong> or a <strong>portfolio of studies</strong> share one logical interface.</li>
+</ul>
+</section>
+<section id="closing" class="level1">
+<h1>Closing</h1>
+<table class="caption-top table">
+<thead>
+<tr class="header">
+<th>Situation</th>
+<th>Prefer</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Portfolio of vendors / studies</td>
+<td>Bound vendor Adapter + <a href="https://cran.r-project.org/package=ksformat">ksformat</a></td>
+</tr>
+<tr class="even">
+<td>Parameterized labels / numeric display</td>
+<td><code>$label</code> via ksformat expression labels and patterns</td>
+</tr>
+<tr class="odd">
+<td>One-time submission harmonisation</td>
+<td>ETL → ADaM; analyse ADaM directly</td>
+</tr>
+<tr class="even">
+<td>Single study, stable names</td>
+<td><code>dplyr</code></td>
+</tr>
+</tbody>
+</table>
+</section>
+<section id="summary" class="level1">
+<h1>Summary</h1>
+<p>Clinical studies often share the same analysis meanings under different column names, codes, dates, and units. The Adapter pattern converts those vendor interfaces into one logical view without changing the analysis client and without permanently rewriting the source tables.</p>
+<p>In this article a vendor Adapter binds <code>{vendor, columns, formats, params, transforms}</code> and optional data. Analysis then uses <code>$raw</code> for delivery values, <code>$get</code> for transformed and decoded analysis values (never factors), and <code>$label</code> for <code>ksformat</code> display — including expression labels with apply-time parameters. The same demography, lab notes, and YAML-built Adapter work across Study A and Vendor B because clients ask only for logical fields such as <code>treatment</code> and <code>age</code>.</p>
+<p>Prefer a bound vendor Adapter plus <code>ksformat</code> when several clients or a portfolio of studies share one interface. Prefer ETL to ADaM, or plain <code>dplyr</code>, when names are already stable or the rename has a single consumer.</p>
+</section>
+<section id="references" class="level1">
+<h1>References</h1>
+<ul>
+<li>Gamma, E., Helm, R., Johnson, R., and Vlissides, J. (1994). <em>Design Patterns: Elements of Reusable Object-Oriented Software</em>. Addison-Wesley.</li>
+<li>ksformat (CRAN): <a href="https://cran.r-project.org/package=ksformat" class="uri">https://cran.r-project.org/package=ksformat</a></li>
+<li>ksformat source: <a href="https://github.com/crow16384/ksformat" class="uri">https://github.com/crow16384/ksformat</a></li>
+</ul>
+
+
+</section>
+
+
+<div id="quarto-appendix" class="default"><section id="footnotes" class="footnotes footnotes-end-of-document"><h2 class="anchored quarto-appendix-heading">Footnotes</h2>
+
+<ol>
+<li id="fn1"><p>Database↩︎</p></li>
+<li id="fn2"><p>Extract, Transform, and Load↩︎</p></li>
+</ol>
+</section></div> ]]></description>
+  <category>R</category>
+  <category>Clinical Trials</category>
+  <category>Data analysis</category>
+  <category>Formats</category>
+  <guid>https://al-garik.github.io/ks-blog/posts/2026-11-30-adapters/</guid>
+  <pubDate>Sun, 29 Nov 2026 21:00:00 GMT</pubDate>
+  <media:content url="https://al-garik.github.io/ks-blog/posts/2026-11-30-adapters/images/post-logo.png" medium="image" type="image/png" height="96" width="144"/>
+</item>
 <item>
   <title>Dynamic Programming for PK Dose Sequences</title>
   <dc:creator>Vladimir Larchenko</dc:creator>
@@ -1890,6 +4464,7 @@ font-style: inherit;"># ...plus: no action while already Holding unless resume/d
 <div class="cell-output-display">
 <div id="ifelse-vs-fsm">
 <div>
+
 <pre class="mermaid mermaid-js" data-label="ifelse-vs-fsm">%%{init: {"flowchart": {"rankSpacing": 24, "nodeSpacing": 14, "padding": 6}}}%%
 flowchart LR
   subgraph tangled [NestedIfElse]
@@ -2460,6 +5035,7 @@ font-style: inherit;">invisible</span>(x)</span>
 <div class="cell-output-display">
 <div id="disposition-graph">
 <div>
+
 <pre class="mermaid mermaid-js" data-label="disposition-graph">stateDiagram-v2
   [*] --&gt; Screening
   Screening --&gt; Eligible: pass_screen
@@ -4288,6 +6864,7 @@ font-style: inherit;">$</span>flag</span></code></pre></div></div>
 <div class="cell-output-display">
 <div id="visit-graph">
 <div>
+
 <pre class="mermaid mermaid-js" data-label="visit-graph">stateDiagram-v2
   [*] --&gt; Scheduled
   Scheduled --&gt; Scheduled: tick before window
@@ -4498,6 +7075,7 @@ Attaching package: 'expm'</code></pre>
 <div class="cell-output-display">
 <div id="hero-hmm">
 <div>
+
 <pre class="mermaid mermaid-js" data-label="hero-hmm">%%{init: {"theme": "base", "themeVariables": {"darkMode": false, "background": "#ffffff", "primaryColor": "#d6eaf8", "primaryTextColor": "#1a252f", "primaryBorderColor": "#1f6f8b", "lineColor": "#2c3e50", "mainBkg": "#d6eaf8", "clusterBkg": "#f7f9fb", "clusterBorder": "#5d6d7e", "titleColor": "#1a252f"}, "flowchart": {"padding": 12, "nodeSpacing": 18, "rankSpacing": 40, "curve": "linear"}}}%%
 flowchart LR
   subgraph hidden [Latent status]
@@ -4819,6 +7397,7 @@ font-style: inherit;">NA_character_</span>)</span></code></pre></div></div>
 <div class="cell-output-display">
 <div id="viterbi-step">
 <div>
+
 <pre class="mermaid mermaid-js" data-label="viterbi-step">%%{init: {"theme": "base", "themeVariables": {"darkMode": false, "primaryColor": "#d6eaf8", "primaryTextColor": "#1a252f", "primaryBorderColor": "#1f6f8b", "lineColor": "#2c3e50", "mainBkg": "#d6eaf8", "titleColor": "#1a252f"}, "flowchart": {"padding": 12, "nodeSpacing": 18, "rankSpacing": 40, "curve": "linear"}}}%%
 flowchart LR
   prev["dp at t-1 over s'"]
@@ -6058,18 +8637,23 @@ font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
 background-color: null;
 font-style: inherit;">as.matrix</span>(<span class="fu" style="color: #4758AB;
 background-color: null;
-font-style: inherit;">logm</span>(P)) <span class="sc" style="color: #5E5E5E;
+font-style: inherit;">logm</span>(P, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">method =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"Eigen"</span>)) <span class="sc" style="color: #5E5E5E;
 background-color: null;
 font-style: inherit;">/</span> <span class="dv" style="color: #AD0000;
 background-color: null;
 font-style: inherit;">4</span></span>
 <span id="cb38-2">Ql</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>              [,1]        [,2]        [,3]        [,4]
-[1,] -0.0979035783  0.07699224  0.01787038 0.003040954
-[2,]  0.0598251562 -0.14913036  0.07772671 0.011578499
-[3,] -0.0007348382  0.07203501 -0.09973973 0.028439562
-[4,]  0.0000000000  0.00000000  0.00000000 0.000000000</code></pre>
+<pre><code>    to
+from            CR          PR          SD          PD
+  CR -0.0979035783  0.07699224  0.01787038 0.003040954
+  PR  0.0598251562 -0.14913036  0.07772671 0.011578499
+  SD -0.0007348382  0.07203501 -0.09973973 0.028439562
+  PD  0.0000000000  0.00000000  0.00000000 0.000000000</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb40" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb40-1"><span class="fu" style="color: #4758AB;
 background-color: null;
@@ -6161,7 +8745,7 @@ background-color: null;
 font-style: inherit;">rowSums</span>(Q)</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
 <pre><code>          CR           PR           SD           PD 
-1.734723e-18 3.469447e-18 2.602085e-18 0.000000e+00 </code></pre>
+1.734723e-18 1.040834e-17 0.000000e+00 0.000000e+00 </code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb44" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb44-1"><span class="fu" style="color: #4758AB;
 background-color: null;
@@ -6837,6 +9421,7 @@ font-style: inherit;">$</span>path</span></code></pre></div></div>
 <div class="cell-output-display">
 <div id="tip-pipeline">
 <div>
+
 <pre class="mermaid mermaid-js" data-label="tip-pipeline">%%{init: {"theme": "base", "themeVariables": {"darkMode": false, "background": "#ffffff", "primaryColor": "#d6eaf8", "primaryTextColor": "#1a252f", "primaryBorderColor": "#1f6f8b", "lineColor": "#2c3e50", "mainBkg": "#d6eaf8", "titleColor": "#1a252f"}, "flowchart": {"padding": 10, "nodeSpacing": 14, "rankSpacing": 22, "curve": "linear"}}}%%
 flowchart TD
   raw["Incomplete data"]
@@ -7605,6 +10190,7 @@ font-style: inherit;">"TRTDRUG"</span>]</span></code></pre></div></div>
 <div class="cell-output-display">
 <div id="tip-architecture">
 <div>
+
 <pre class="mermaid mermaid-js" data-label="tip-architecture">%%{init: {"theme": "base", "themeVariables": {"darkMode": false, "background": "#ffffff", "primaryColor": "#d6eaf8", "primaryTextColor": "#1a252f", "primaryBorderColor": "#1f6f8b", "lineColor": "#2c3e50", "mainBkg": "#d6eaf8", "clusterBkg": "#f7f9fb", "clusterBorder": "#5d6d7e", "titleColor": "#1a252f"}, "flowchart": {"padding": 10, "nodeSpacing": 14, "rankSpacing": 26, "curve": "linear"}}}%%
 flowchart TD
   raw["Original incomplete data"]
@@ -9803,6 +12389,7 @@ font-style: inherit;">"drop"</span></span>
 <div class="cell-output-display">
 <div id="decorator-stack">
 <div>
+
 <pre class="mermaid mermaid-js" data-label="decorator-stack">%%{init: {"theme": "neutral", "flowchart": {"rankSpacing": 36, "nodeSpacing": 16, "padding": 4}}}%%
 flowchart LR
   callNode[CallAnalysis] --&gt; val[Validation]
@@ -10360,7 +12947,7 @@ font-style: inherit;">analysis_demo</span>(demo_adsl)</span></code></pre></div><
 <pre><code>[mean_sd_by_trt] finished</code></pre>
 </div>
 <div class="cell-output cell-output-stderr">
-<pre><code>Elapsed: 0.019 s</code></pre>
+<pre><code>Elapsed: 0.014 s</code></pre>
 </div>
 <div class="cell-output cell-output-stdout">
 <pre><code># A tibble: 2 × 4
@@ -10434,7 +13021,7 @@ font-style: inherit;">demog_pipeline</span>(demo_adsl)</span></code></pre></div>
 <pre><code>[demog] finished</code></pre>
 </div>
 <div class="cell-output cell-output-stderr">
-<pre><code>Elapsed: 0.025 s</code></pre>
+<pre><code>Elapsed: 0.011 s</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb19" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb19-1">demog_out<span class="sc" style="color: #5E5E5E;
 background-color: null;
@@ -10474,7 +13061,7 @@ $data_digest
 [1] "383d0381481e749027197b84c3086256"
 
 $r_version
-[1] "R version 4.6.1 (2026-06-24)"</code></pre>
+[1] "R version 4.6.2 (2026-10-29)"</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb23" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb23-1">demog_out<span class="sc" style="color: #5E5E5E;
 background-color: null;
@@ -10740,7 +13327,7 @@ font-style: inherit;">with_timing</span>()</span>
 background-color: null;
 font-style: inherit;">lab_pipeline</span>(demo_labs_wide)</span></code></pre></div></div>
 <div class="cell-output cell-output-stderr">
-<pre><code>Elapsed: 0.042 s</code></pre>
+<pre><code>Elapsed: 0.013 s</code></pre>
 </div>
 <div class="cell-output cell-output-stdout">
 <pre><code># A tibble: 12 × 6
@@ -10939,7 +13526,7 @@ font-style: inherit;">cox_pipeline</span>(demo_adtte)</span></code></pre></div><
 <pre><code>[cox_trt] finished</code></pre>
 </div>
 <div class="cell-output cell-output-stderr">
-<pre><code>Elapsed: 0.013 s</code></pre>
+<pre><code>Elapsed: 0.012 s</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb35" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb35-1"><span class="fu" style="color: #4758AB;
 background-color: null;
@@ -11208,7 +13795,7 @@ font-style: inherit;">1</span>L))</span></code></pre></div></div>
 <pre><code>Cache miss — running analysis</code></pre>
 </div>
 <div class="cell-output cell-output-stderr">
-<pre><code>Elapsed: 3.982 s</code></pre>
+<pre><code>Elapsed: 1.491 s</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb42" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb42-1">t2 <span class="ot" style="color: #003B4F;
 background-color: null;
@@ -11231,7 +13818,7 @@ font-style: inherit;">1</span>L))</span></code></pre></div></div>
 <pre><code>Cache hit: boot-age-c138e65fdd9ef0caa8c65e8777f063c8.rds</code></pre>
 </div>
 <div class="cell-output cell-output-stderr">
-<pre><code>Elapsed: 0.001 s</code></pre>
+<pre><code>Elapsed: 0.000 s</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb45" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb45-1"><span class="fu" style="color: #4758AB;
 background-color: null;
@@ -11256,7 +13843,7 @@ background-color: null;
 font-style: inherit;">"elapsed"</span>]]))</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
 <pre><code> first_s second_s 
-   3.982    0.001 </code></pre>
+   1.491    0.001 </code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb49" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb49-1">r1</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
@@ -11581,6 +14168,7 @@ font-style: inherit;">"Wrote "</span>, path)</span>
 <div class="cell-output-display">
 <div id="kstfl-decorators">
 <div>
+
 <pre class="mermaid mermaid-js" data-label="kstfl-decorators">%%{init: {"theme": "neutral", "flowchart": {"rankSpacing": 28, "nodeSpacing": 12, "padding": 4}}}%%
 flowchart LR
   spec[TFLspec] --&gt; validate[ValidateSpec]
@@ -11658,6 +14246,7 @@ font-style: inherit;">"T14.1.1"</span>)</span></code></pre></div></div>
 <div class="cell-output-display">
 <div id="pattern-neighbours">
 <div>
+
 <pre class="mermaid mermaid-js" data-label="pattern-neighbours">%%{init: {"theme": "neutral", "flowchart": {"rankSpacing": 32, "nodeSpacing": 18, "padding": 4}}}%%
 flowchart LR
   facade[Facade] --&gt; builder[Builder]
@@ -15977,6 +18566,7 @@ font-style: inherit;">"</span>))</span>
 <div>
 <p></p><figure class="figure"><p></p>
 <div>
+
 <pre class="mermaid mermaid-js">flowchart TD
     A([Original Dataset])
     B([Multiple Imputation])
@@ -16144,8 +18734,7 @@ background-color: null;
 font-style: inherit;">mianalyze</span>(est, err)</span>
 <span id="cb3-4">out</span></code></pre></div></div>
 <div class="cell-output-display">
-<section id="variance-information-4-imputations" class="level2">
-<h2 class="anchored" data-anchor-id="variance-information-4-imputations">Variance Information (4 Imputations)</h2>
+<p><strong>Variance Information (4 Imputations)</strong></p>
 <table class="caption-top table table-sm table-striped small">
 <thead>
 <tr class="header">
@@ -16164,9 +18753,7 @@ font-style: inherit;">mianalyze</span>(est, err)</span>
 </tr>
 </tbody>
 </table>
-</section>
-<section id="missing-data-diagnostics" class="level2">
-<h2 class="anchored" data-anchor-id="missing-data-diagnostics">Missing Data Diagnostics</h2>
+<p><strong>Missing Data Diagnostics</strong></p>
 <table class="caption-top table table-sm table-striped small">
 <colgroup>
 <col style="width: 37%">
@@ -16188,9 +18775,7 @@ font-style: inherit;">mianalyze</span>(est, err)</span>
 </tr>
 </tbody>
 </table>
-</section>
-<section id="parameter-estimates-4-imputations" class="level2">
-<h2 class="anchored" data-anchor-id="parameter-estimates-4-imputations">Parameter Estimates (4 Imputations)</h2>
+<p><strong>Parameter Estimates (4 Imputations)</strong></p>
 <table class="caption-top table table-sm table-striped small">
 <thead>
 <tr class="header">
@@ -16211,9 +18796,7 @@ font-style: inherit;">mianalyze</span>(est, err)</span>
 </tr>
 </tbody>
 </table>
-</section>
-<section id="hypothesis-test" class="level2">
-<h2 class="anchored" data-anchor-id="hypothesis-test">Hypothesis Test</h2>
+<p><strong>Hypothesis Test</strong></p>
 <table class="caption-top table table-sm table-striped small">
 <thead>
 <tr class="header">
@@ -16234,7 +18817,6 @@ font-style: inherit;">mianalyze</span>(est, err)</span>
 </tr>
 </tbody>
 </table>
-</section>
 </div>
 </div>
 </section>
@@ -16418,8 +19000,7 @@ font-style: inherit;">1.12</span>)</span>
 background-color: null;
 font-style: inherit;">mianalyze</span>(est, err)</span></code></pre></div></div>
 <div class="cell-output-display">
-<section id="variance-information-5-imputations" class="level2">
-<h2 class="anchored" data-anchor-id="variance-information-5-imputations">Variance Information (5 Imputations)</h2>
+<p><strong>Variance Information (5 Imputations)</strong></p>
 <table class="caption-top table table-sm table-striped small">
 <thead>
 <tr class="header">
@@ -16438,9 +19019,7 @@ font-style: inherit;">mianalyze</span>(est, err)</span></code></pre></div></div>
 </tr>
 </tbody>
 </table>
-</section>
-<section id="missing-data-diagnostics-1" class="level2">
-<h2 class="anchored" data-anchor-id="missing-data-diagnostics-1">Missing Data Diagnostics</h2>
+<p><strong>Missing Data Diagnostics</strong></p>
 <table class="caption-top table table-sm table-striped small">
 <colgroup>
 <col style="width: 37%">
@@ -16462,9 +19041,7 @@ font-style: inherit;">mianalyze</span>(est, err)</span></code></pre></div></div>
 </tr>
 </tbody>
 </table>
-</section>
-<section id="parameter-estimates-5-imputations" class="level2">
-<h2 class="anchored" data-anchor-id="parameter-estimates-5-imputations">Parameter Estimates (5 Imputations)</h2>
+<p><strong>Parameter Estimates (5 Imputations)</strong></p>
 <table class="caption-top table table-sm table-striped small">
 <thead>
 <tr class="header">
@@ -16485,9 +19062,7 @@ font-style: inherit;">mianalyze</span>(est, err)</span></code></pre></div></div>
 </tr>
 </tbody>
 </table>
-</section>
-<section id="hypothesis-test-1" class="level2">
-<h2 class="anchored" data-anchor-id="hypothesis-test-1">Hypothesis Test</h2>
+<p><strong>Hypothesis Test</strong></p>
 <table class="caption-top table table-sm table-striped small">
 <thead>
 <tr class="header">
@@ -16508,7 +19083,6 @@ font-style: inherit;">mianalyze</span>(est, err)</span></code></pre></div></div>
 </tr>
 </tbody>
 </table>
-</section>
 </div>
 </div>
 <p>Interpretation:</p>
@@ -16559,8 +19133,7 @@ background-color: null;
 font-style: inherit;">mianalyze</span>(log_or, se_log_or)</span>
 <span id="cb6-4">res</span></code></pre></div></div>
 <div class="cell-output-display">
-<section id="variance-information-5-imputations-1" class="level2">
-<h2 class="anchored" data-anchor-id="variance-information-5-imputations-1">Variance Information (5 Imputations)</h2>
+<p><strong>Variance Information (5 Imputations)</strong></p>
 <table class="caption-top table table-sm table-striped small">
 <thead>
 <tr class="header">
@@ -16579,9 +19152,7 @@ font-style: inherit;">mianalyze</span>(log_or, se_log_or)</span>
 </tr>
 </tbody>
 </table>
-</section>
-<section id="missing-data-diagnostics-2" class="level2">
-<h2 class="anchored" data-anchor-id="missing-data-diagnostics-2">Missing Data Diagnostics</h2>
+<p><strong>Missing Data Diagnostics</strong></p>
 <table class="caption-top table table-sm table-striped small">
 <colgroup>
 <col style="width: 37%">
@@ -16603,9 +19174,7 @@ font-style: inherit;">mianalyze</span>(log_or, se_log_or)</span>
 </tr>
 </tbody>
 </table>
-</section>
-<section id="parameter-estimates-5-imputations-1" class="level2">
-<h2 class="anchored" data-anchor-id="parameter-estimates-5-imputations-1">Parameter Estimates (5 Imputations)</h2>
+<p><strong>Parameter Estimates (5 Imputations)</strong></p>
 <table class="caption-top table table-sm table-striped small">
 <thead>
 <tr class="header">
@@ -16626,9 +19195,7 @@ font-style: inherit;">mianalyze</span>(log_or, se_log_or)</span>
 </tr>
 </tbody>
 </table>
-</section>
-<section id="hypothesis-test-2" class="level2">
-<h2 class="anchored" data-anchor-id="hypothesis-test-2">Hypothesis Test</h2>
+<p><strong>Hypothesis Test</strong></p>
 <table class="caption-top table table-sm table-striped small">
 <thead>
 <tr class="header">
@@ -16649,7 +19216,6 @@ font-style: inherit;">mianalyze</span>(log_or, se_log_or)</span>
 </tr>
 </tbody>
 </table>
-</section>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb7" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb7-1"></span>
 <span id="cb7-2"><span class="fu" style="color: #4758AB;
@@ -16728,8 +19294,7 @@ background-color: null;
 font-style: inherit;">mianalyze</span>(log_hr, se)</span>
 <span id="cb8-4">res</span></code></pre></div></div>
 <div class="cell-output-display">
-<section id="variance-information-5-imputations-2" class="level2">
-<h2 class="anchored" data-anchor-id="variance-information-5-imputations-2">Variance Information (5 Imputations)</h2>
+<p><strong>Variance Information (5 Imputations)</strong></p>
 <table class="caption-top table table-sm table-striped small">
 <thead>
 <tr class="header">
@@ -16748,9 +19313,7 @@ font-style: inherit;">mianalyze</span>(log_hr, se)</span>
 </tr>
 </tbody>
 </table>
-</section>
-<section id="missing-data-diagnostics-3" class="level2">
-<h2 class="anchored" data-anchor-id="missing-data-diagnostics-3">Missing Data Diagnostics</h2>
+<p><strong>Missing Data Diagnostics</strong></p>
 <table class="caption-top table table-sm table-striped small">
 <colgroup>
 <col style="width: 37%">
@@ -16772,9 +19335,7 @@ font-style: inherit;">mianalyze</span>(log_hr, se)</span>
 </tr>
 </tbody>
 </table>
-</section>
-<section id="parameter-estimates-5-imputations-2" class="level2">
-<h2 class="anchored" data-anchor-id="parameter-estimates-5-imputations-2">Parameter Estimates (5 Imputations)</h2>
+<p><strong>Parameter Estimates (5 Imputations)</strong></p>
 <table class="caption-top table table-sm table-striped small">
 <thead>
 <tr class="header">
@@ -16795,9 +19356,7 @@ font-style: inherit;">mianalyze</span>(log_hr, se)</span>
 </tr>
 </tbody>
 </table>
-</section>
-<section id="hypothesis-test-3" class="level2">
-<h2 class="anchored" data-anchor-id="hypothesis-test-3">Hypothesis Test</h2>
+<p><strong>Hypothesis Test</strong></p>
 <table class="caption-top table table-sm table-striped small">
 <thead>
 <tr class="header">
@@ -16818,7 +19377,6 @@ font-style: inherit;">mianalyze</span>(log_hr, se)</span>
 </tr>
 </tbody>
 </table>
-</section>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb9" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb9-1"></span>
 <span id="cb9-2"><span class="fu" style="color: #4758AB;
@@ -17043,8 +19601,7 @@ font-style: inherit;">30</span></span>
 <span id="cb11-5">)</span>
 <span id="cb11-6">oxygen</span></code></pre></div></div>
 <div class="cell-output-display">
-<section id="variance-information-5-imputations-3" class="level2">
-<h2 class="anchored" data-anchor-id="variance-information-5-imputations-3">Variance Information (5 Imputations)</h2>
+<p><strong>Variance Information (5 Imputations)</strong></p>
 <table class="caption-top table table-sm table-striped small">
 <thead>
 <tr class="header">
@@ -17063,9 +19620,7 @@ font-style: inherit;">30</span></span>
 </tr>
 </tbody>
 </table>
-</section>
-<section id="missing-data-diagnostics-4" class="level2">
-<h2 class="anchored" data-anchor-id="missing-data-diagnostics-4">Missing Data Diagnostics</h2>
+<p><strong>Missing Data Diagnostics</strong></p>
 <table class="caption-top table table-sm table-striped small">
 <colgroup>
 <col style="width: 37%">
@@ -17087,9 +19642,7 @@ font-style: inherit;">30</span></span>
 </tr>
 </tbody>
 </table>
-</section>
-<section id="parameter-estimates-5-imputations-3" class="level2">
-<h2 class="anchored" data-anchor-id="parameter-estimates-5-imputations-3">Parameter Estimates (5 Imputations)</h2>
+<p><strong>Parameter Estimates (5 Imputations)</strong></p>
 <table class="caption-top table table-sm table-striped small">
 <thead>
 <tr class="header">
@@ -17110,9 +19663,7 @@ font-style: inherit;">30</span></span>
 </tr>
 </tbody>
 </table>
-</section>
-<section id="hypothesis-test-4" class="level2">
-<h2 class="anchored" data-anchor-id="hypothesis-test-4">Hypothesis Test</h2>
+<p><strong>Hypothesis Test</strong></p>
 <table class="caption-top table table-sm table-striped small">
 <thead>
 <tr class="header">
@@ -17133,7 +19684,6 @@ font-style: inherit;">30</span></span>
 </tr>
 </tbody>
 </table>
-</section>
 </div>
 </div>
 <p>Comparison with SAS Output 58.1.2 / 58.1.3 (Oxygen). Small differences are expected because the User’s Guide prints input means/SEs with limited precision.</p>
@@ -17679,8 +20229,7 @@ font-style: inherit;">err =</span> <span class="dv" style="color: #AD0000;
 background-color: null;
 font-style: inherit;">2</span>)</span></code></pre></div></div>
 <div class="cell-output-display">
-<section id="variance-information-1-imputations" class="level2">
-<h2 class="anchored" data-anchor-id="variance-information-1-imputations">Variance Information (1 Imputations)</h2>
+<p><strong>Variance Information (1 Imputations)</strong></p>
 <table class="caption-top table table-sm table-striped small">
 <thead>
 <tr class="header">
@@ -17699,9 +20248,7 @@ font-style: inherit;">2</span>)</span></code></pre></div></div>
 </tr>
 </tbody>
 </table>
-</section>
-<section id="missing-data-diagnostics-5" class="level2">
-<h2 class="anchored" data-anchor-id="missing-data-diagnostics-5">Missing Data Diagnostics</h2>
+<p><strong>Missing Data Diagnostics</strong></p>
 <table class="caption-top table table-sm table-striped small">
 <colgroup>
 <col style="width: 37%">
@@ -17723,9 +20270,7 @@ font-style: inherit;">2</span>)</span></code></pre></div></div>
 </tr>
 </tbody>
 </table>
-</section>
-<section id="parameter-estimates-1-imputations" class="level2">
-<h2 class="anchored" data-anchor-id="parameter-estimates-1-imputations">Parameter Estimates (1 Imputations)</h2>
+<p><strong>Parameter Estimates (1 Imputations)</strong></p>
 <table class="caption-top table table-sm table-striped small">
 <thead>
 <tr class="header">
@@ -17746,9 +20291,7 @@ font-style: inherit;">2</span>)</span></code></pre></div></div>
 </tr>
 </tbody>
 </table>
-</section>
-<section id="hypothesis-test-5" class="level2">
-<h2 class="anchored" data-anchor-id="hypothesis-test-5">Hypothesis Test</h2>
+<p><strong>Hypothesis Test</strong></p>
 <table class="caption-top table table-sm table-striped small">
 <thead>
 <tr class="header">
@@ -17769,7 +20312,6 @@ font-style: inherit;">2</span>)</span></code></pre></div></div>
 </tr>
 </tbody>
 </table>
-</section>
 </div>
 </div>
 <p>Here <img src="https://latex.codecogs.com/png.latex?B%20=%200">, <img src="https://latex.codecogs.com/png.latex?T%20=%20%5Cbar%7BU%7D">, and results reduce to ordinary complete-data inference.</p>
@@ -17797,8 +20339,7 @@ font-style: inherit;">1</span>, <span class="dv" style="color: #AD0000;
 background-color: null;
 font-style: inherit;">5</span>))</span></code></pre></div></div>
 <div class="cell-output-display">
-<section id="variance-information-5-imputations-4" class="level2">
-<h2 class="anchored" data-anchor-id="variance-information-5-imputations-4">Variance Information (5 Imputations)</h2>
+<p><strong>Variance Information (5 Imputations)</strong></p>
 <table class="caption-top table table-sm table-striped small">
 <thead>
 <tr class="header">
@@ -17817,9 +20358,7 @@ font-style: inherit;">5</span>))</span></code></pre></div></div>
 </tr>
 </tbody>
 </table>
-</section>
-<section id="missing-data-diagnostics-6" class="level2">
-<h2 class="anchored" data-anchor-id="missing-data-diagnostics-6">Missing Data Diagnostics</h2>
+<p><strong>Missing Data Diagnostics</strong></p>
 <table class="caption-top table table-sm table-striped small">
 <colgroup>
 <col style="width: 37%">
@@ -17841,9 +20380,7 @@ font-style: inherit;">5</span>))</span></code></pre></div></div>
 </tr>
 </tbody>
 </table>
-</section>
-<section id="parameter-estimates-5-imputations-4" class="level2">
-<h2 class="anchored" data-anchor-id="parameter-estimates-5-imputations-4">Parameter Estimates (5 Imputations)</h2>
+<p><strong>Parameter Estimates (5 Imputations)</strong></p>
 <table class="caption-top table table-sm table-striped small">
 <thead>
 <tr class="header">
@@ -17864,9 +20401,7 @@ font-style: inherit;">5</span>))</span></code></pre></div></div>
 </tr>
 </tbody>
 </table>
-</section>
-<section id="hypothesis-test-6" class="level2">
-<h2 class="anchored" data-anchor-id="hypothesis-test-6">Hypothesis Test</h2>
+<p><strong>Hypothesis Test</strong></p>
 <table class="caption-top table table-sm table-striped small">
 <thead>
 <tr class="header">
@@ -17887,7 +20422,6 @@ font-style: inherit;">5</span>))</span></code></pre></div></div>
 </tr>
 </tbody>
 </table>
-</section>
 </div>
 </div>
 <p>When all imputations produce the same estimate, <img src="https://latex.codecogs.com/png.latex?B%20=%200"> and no additional uncertainty is attributed to missing data.</p>

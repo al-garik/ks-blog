@@ -1,0 +1,599 @@
+---
+title: "Adapter Pattern in R for Clinical Statistics"
+subtitle: "Vendor-bound interfaces over study-specific data — with `ksformat`"
+author: "Vladimir Larchenko"
+date: 2026-11-30
+categories: [R, Clinical Trials, Data analysis, Formats]
+image: images/post-logo.png
+---
+
+![Adapter architecture](images/post-logo.png){fig-align="center"}
+
+# Introduction
+
+Clinical data carry the same *meaning* in DB[^1] under different names and codes:
+`AGE` vs `AGEY`, `TRT01P` vs `ARMCD`, `Drug A` vs `DRUG_A`, ISO dates vs
+SAS like dates `02FEB2021`. The **Adapter** pattern (Gamma et al., 1994) converts one
+interface into another **without changing the client** and **without permanently rewriting the source**.
+Unlike ETL[^2], it *presents* a logical view while raw tables stay as delivered.
+
+[^1]: Database
+[^2]: Extract, Transform, and Load
+
+In R, a practical clinical Adapter is a small functional object bound to
+a **vendor** (or study): a column map, a
+[ksformat](https://cran.r-project.org/package=ksformat) catalog for
+decode/display, and optional apply-time parameters. Bind the data once;
+then call `$raw`, `$get`, and `$label` without re-passing vendor id or
+the data frame.
+
+Analysis asks for `treatment` using `$get("treatment")` / `$as_tbl()`, never `TRT01P`.
+
+```{r}
+#| label: packages
+library(dplyr, warn.conflicts = FALSE)
+library(purrr)
+library(yaml)
+library(ksformat)
+```
+
+# Motivation
+
+Without an Adapter, vendor logic leaks into every analysis:
+
+```r
+if (vendor == "A") {
+  age <- data$AGE
+} else if (vendor == "B") {
+  age <- data$AGEY
+}
+```
+
+That multiplies across treatment codes, sex, labs, dates, and units.
+
+```{mermaid}
+%%| label: adapter-flow
+%%| fig-width: 6.5
+%%| fig-height: 2.2
+%%| out-width: "100%"
+%%{init: {"flowchart": {"rankSpacing": 55, "nodeSpacing": 25, "padding": 8}}}%%
+flowchart LR
+  client[StudyIndependentAnalysis]
+  va[VendorAdapter]
+  map[ColumnMap]
+  fmt[ksformatCatalog]
+  data[BoundData]
+  client --> va
+  va --> map
+  va --> fmt
+  va --> data
+```
+
+| Nearby idea | Role |
+|---|---|
+| Permanent ETL rename | Writes a harmonised table; clients still hardcode the *new* names |
+| One-off `dplyr::rename` | Fine for one script; not a shared interface for stats, QC, and TFLs |
+| Factory | *Creates* readers; Adapter *normalises access* after data exist |
+
+# One Adapter: vendor + `ksformat`
+
+A vendor Adapter holds `{vendor, columns, formats, params}` and may
+**bind** a data frame:
+
+| Method | Meaning |
+|---|---|
+| `$raw(field)` | Physical column as delivered (no transform, no invalue) |
+| `$get(field)` | Analysis value: transform then invalue if configured — **never** a factor |
+| `$label(field)` | Formatted character via ksformat (`format` or `expr`) on `$get()` |
+| `$bind(data)` | Return the same Adapter with data closed over |
+
+Inbound decode uses `finput` / `finputc`. Outbound display uses `fput` /
+`fputc` / `fputn` / `fnew_date`. Expression labels (`.x1`, …) are
+applied inside `$label` when a field has `expr`.
+
+Let's start.
+
+```{r}
+#| label: vendor-formats
+
+# Clear the format library before registering (hygiene):
+fclear()
+
+# Helper functions
+`%||%` <- function(x, y) if (is.null(x)) y else x
+
+creat_umol_to_mgdl <- function(x) {
+  round(x / 88.4, 2)
+}
+
+parse_vendor_date <- function(x) {
+  x <- as.character(x)
+  out <- rep(as.Date(NA), length(x))
+  iso <- grepl("^\\d{4}-\\d{2}-\\d{2}", x)
+  out[iso] <- as.Date(x[iso])
+  sas_like <- !iso & !is.na(x) & grepl("^[0-9]{1,2}[A-Za-z]{3}[0-9]{4}$", x)
+  if (any(sas_like)) {
+    old_loc <- Sys.getlocale("LC_TIME")
+    on.exit(Sys.setlocale("LC_TIME", old_loc), add = TRUE)
+    Sys.setlocale("LC_TIME", "C")
+    out[sas_like] <- as.Date(toupper(x[sas_like]), format = "%d%b%Y")
+  }
+  out
+}
+
+# Inbound → canonical codes
+finput(
+  "Placebo" = "PBO",
+  "Drug A" = "DRUG_A",
+  "None" = "NONE",
+  .missing = "NONE",
+  .other = "ERROR",
+  name = "study_a.trt",
+  target_type = "character",
+  ignore_case = TRUE
+)
+
+finput(
+  "PBO" = "PBO",
+  "DRUG_A" = "DRUG_A",
+  .missing = "NONE",
+  .other = "ERROR",
+  name = "vendor_b.trt",
+  target_type = "character",
+  ignore_case = TRUE
+)
+
+finput(
+  "F" = "F",
+  "M" = "M",
+  .missing = "U",
+  .other = "ERROR",
+  name = "study_a.sex",
+  target_type = "character",
+  ignore_case = TRUE
+)
+
+finput(
+  "F" = "F",
+  "M" = "M",
+  .missing = "U",
+  .other = "ERROR",
+  name = "vendor_b.sex",
+  target_type = "character",
+  ignore_case = TRUE
+)
+
+# Shared outbound labels
+fnew(
+  "PBO" = "Placebo",
+  "DRUG_A" = "Drug A",
+  "NONE" = "Not randomized",
+  name = "trt_lbl",
+  type = "character",
+  ignore_case = TRUE
+)
+
+fnew(
+  "F" = "Female",
+  "M" = "Male",
+  "U" = "Unknown",
+  name = "sex_lbl",
+  type = "character",
+  ignore_case = TRUE
+)
+
+fnew_date("%Y-%m-%d", name = "study_a.date", type = "date")
+fnew_date("DATE9.", name = "vendor_b.date")
+fnew("%.2f mg/dL", type = "numeric", name = "creat_disp")
+
+fnew(
+  "high" = "sprintf('[%s] ALT %.0f > threshold %.0f', .x1, .x2, .x3)",
+  "ok" = "sprintf('[%s] ALT %.0f within limit', .x1, .x2)",
+  name = "lab_note",
+  type = "character"
+)
+```
+
+```{r}
+#| label: make-vendor-adapter
+#' Vendor-bound adapter: columns + ksformat + optional bound data.
+#'
+#' @param vendor Vendor / study id (internal; used as `.x1` in expr labels).
+#' @param columns Named list: logical → physical column.
+#' @param formats Per-field list with optional `invalue`, `format`, `expr`.
+#' @param params Apply-time args (e.g. `alt_threshold`).
+#' @param transforms Named transforms applied in `$get` only (before invalue).
+#' @param data Optional data frame to bind at construction.
+#' @return List with `$raw`, `$get`, `$label`, `$bind`, `$as_tbl`.
+make_vendor_adapter <- function(
+  vendor,
+  columns,
+  formats = list(),
+  params = list(),
+  transforms = list(),
+  data = NULL
+) {
+  stopifnot(is.character(vendor), length(vendor) == 1L)
+  stopifnot(length(columns) > 0L, !is.null(names(columns)))
+
+  bound_data <- data
+
+  resolve_data <- function(data) {
+    if (!is.null(data)) {
+      return(data)
+    }
+    if (!is.null(bound_data)) {
+      return(bound_data)
+    }
+    stop(
+      "No data bound; pass data= or call $bind(data) first.",
+      call. = FALSE
+    )
+  }
+
+  pick <- function(field, data) {
+    if (!field %in% names(columns)) {
+      stop(sprintf("Unknown logical field '%s'.", field), call. = FALSE)
+    }
+    col <- columns[[field]]
+    if (!col %in% names(data)) {
+      stop(
+        sprintf("Physical column '%s' for '%s' not found.", col, field),
+        call. = FALSE
+      )
+    }
+    data[[col]]
+  }
+
+  raw_one <- function(field, data = NULL) {
+    pick(field, resolve_data(data))
+  }
+
+  get_one <- function(field, data = NULL) {
+    data <- resolve_data(data)
+    x <- pick(field, data)
+    if (!is.null(transforms[[field]])) {
+      x <- transforms[[field]](x)
+    }
+    inv <- formats[[field]]$invalue
+    if (!is.null(inv)) {
+      x <- finputc(as.character(x), inv)
+    }
+    x
+  }
+
+  label_one <- function(field, data = NULL) {
+    data <- resolve_data(data)
+    spec <- formats[[field]] %||% list()
+
+    if (!is.null(spec$expr)) {
+      flag <- as.character(raw_one(field, data))
+      thr <- params$alt_threshold %||% 40
+      alt <- raw_one("alt", data)
+      return(fput(flag, spec$expr, vendor, alt, thr))
+    }
+
+    x <- get_one(field, data)
+    fmt <- spec$format
+    if (is.null(fmt)) {
+      return(as.character(x))
+    }
+    fput(x, fmt)
+  }
+
+  as_tbl_one <- function(fields = NULL, data = NULL) {
+    data <- resolve_data(data)
+    if (is.null(fields)) {
+      fields <- names(columns)
+    }
+    cols <- purrr::map(fields, function(nm) get_one(nm, data))
+    names(cols) <- fields
+    dplyr::as_tibble(cols)
+  }
+
+  list(
+    vendor = vendor,
+    data = function() bound_data,
+    raw = raw_one,
+    get = get_one,
+    label = label_one,
+    bind = function(data) {
+      make_vendor_adapter(
+        vendor = vendor,
+        columns = columns,
+        formats = formats,
+        params = params,
+        transforms = transforms,
+        data = data
+      )
+    },
+    names = function() names(columns),
+    as_tbl = as_tbl_one
+  )
+}
+```
+
+# Worked example: two vendors, one analysis
+
+| Logical | Study A | Vendor B |
+|---|---|---|
+| `subject_id` | `USUBJID` | `SUBJECT` |
+| `treatment` | `TRT01P` (`Drug A` / `Placebo`) | `ARMCD` (`DRUG_A` / `PBO`) |
+| `age` / `sex` | `AGE` / `SEX` | `AGEY` / `GENDER` |
+| `alt` | `ALT` | `ALT_U` |
+| `creat` | `CREAT` (mg/dL) | `CREAT_UMOL` (µmol/L → mg/dL in `$get`) |
+| `start_date` | `RFSTDTC` (Date) | `START_DT` (`10JAN2025` → Date in `$get`) |
+
+```{r}
+#| label: study-data
+study_a <- tibble(
+  USUBJID = rep(c("P001", "P002", "P003"), each = 2),
+  AGE = rep(c(52L, 61L, 47L), each = 2),
+  SEX = rep(c("F", "M", "F"), each = 2),
+  TRT01P = rep(c("Drug A", "Placebo", "Drug A"), each = 2),
+  RFSTDTC = rep(
+    as.Date(c("2025-01-10", "2025-01-12", "2025-02-01")),
+    each = 2
+  ),
+  AVISIT = rep(c("Baseline", "Week 4"), times = 3),
+  ALT = c(28, 62, 22, 24, 35, 38),
+  CREAT = c(0.9, 0.95, 1.1, 1.05, 0.8, 0.82)
+) |>
+  mutate(LAB_FLAG = if_else(ALT > 40, "high", "ok"))
+
+study_b <- tibble(
+  SUBJECT = rep(c("P001", "P002", "P003"), each = 2),
+  AGEY = rep(c(52L, 61L, 47L), each = 2),
+  GENDER = rep(c("F", "M", "F"), each = 2),
+  ARMCD = rep(c("DRUG_A", "PBO", "DRUG_A"), each = 2),
+  START_DT = rep(c("10JAN2025", "12JAN2025", "01FEB2025"), each = 2),
+  VISIT_NAME = rep(c("Baseline", "Week 4"), times = 3),
+  ALT_U = c(28, 62, 22, 24, 35, 38),
+  CREAT_UMOL = c(79.6, 84.0, 97.2, 92.8, 70.7, 72.5)
+) |>
+  mutate(LAB_FLAG = if_else(ALT_U > 40, "high", "ok"))
+
+study_a_subj <- study_a |> distinct(USUBJID, .keep_all = TRUE)
+study_b_subj <- study_b |> distinct(SUBJECT, .keep_all = TRUE)
+```
+
+Data can be passed at construction (`data=`) or bound later with `$bind()`.
+Both approaches are shown below.
+
+Bind data once, then work without re-passing vendor or data:
+
+```{r}
+#| label: vendor-adapters
+
+# Bind using data=
+bound_a <- make_vendor_adapter(
+  vendor = "study_a",
+  columns = list(
+    subject_id = "USUBJID",
+    treatment = "TRT01P",
+    age = "AGE",
+    sex = "SEX",
+    start_date = "RFSTDTC",
+    creat = "CREAT",
+    alt = "ALT",
+    lab_flag = "LAB_FLAG"
+  ),
+  formats = list(
+    treatment = list(invalue = "study_a.trt", format = "trt_lbl"),
+    sex = list(invalue = "study_a.sex", format = "sex_lbl"),
+    start_date = list(format = "study_a.date"),
+    creat = list(format = "creat_disp"),
+    lab_flag = list(expr = "lab_note")
+  ),
+  params = list(alt_threshold = 40),
+  data = study_a_subj
+)
+
+# Bind using $bind()
+bound_b <- make_vendor_adapter(
+  vendor = "vendor_b",
+  columns = list(
+    subject_id = "SUBJECT",
+    treatment = "ARMCD",
+    age = "AGEY",
+    sex = "GENDER",
+    start_date = "START_DT",
+    creat = "CREAT_UMOL",
+    alt = "ALT_U",
+    lab_flag = "LAB_FLAG"
+  ),
+  formats = list(
+    treatment = list(invalue = "vendor_b.trt", format = "trt_lbl"),
+    sex = list(invalue = "vendor_b.sex", format = "sex_lbl"),
+    start_date = list(format = "vendor_b.date"),
+    creat = list(format = "creat_disp"),
+    lab_flag = list(expr = "lab_note")
+  ),
+  params = list(alt_threshold = 40),
+  transforms = list(
+    start_date = parse_vendor_date,
+    creat = creat_umol_to_mgdl
+  )
+)$bind(study_b_subj)
+```
+
+Simple usage examples:
+
+```{r}
+#| label: adapters-usage-example
+# raw = as delivered; get = transformed / decoded; label = display text
+bound_a$raw("treatment")
+bound_a$get("treatment")
+bound_b$get("treatment")
+
+bound_a$label("treatment")
+bound_b$label("sex")
+
+bound_a$raw("start_date")
+bound_b$raw("start_date")
+bound_a$get("start_date")
+bound_b$get("start_date")
+bound_a$label("start_date")
+bound_b$label("start_date")
+
+bound_a$raw("creat")
+bound_b$raw("creat")
+bound_a$get("creat")
+bound_b$get("creat")
+bound_a$label("creat")
+bound_b$label("creat")
+```
+
+Study-independent demography uses only the bound Adapter:
+
+```{r}
+#| label: demog-vendor
+summarise_demog <- function(adapter) {
+  adapter$as_tbl(fields = c("subject_id", "treatment", "age", "sex")) |>
+    distinct(subject_id, .keep_all = TRUE) |>
+    group_by(treatment, sex) |>
+    summarise(
+      n = n(),
+      mean_age = mean(age, na.rm = TRUE),
+      .groups = "drop"
+    ) |>
+    arrange(treatment, sex)
+}
+
+demog_a <- summarise_demog(bound_a)
+demog_b <- summarise_demog(bound_b)
+demog_a
+demog_b
+identical(demog_a, demog_b)
+```
+
+## Formats with parameters
+
+`$label("lab_flag")` applies the shared `lab_note` expression format.
+Vendor id and threshold come from the Adapter; ALT from bound data:
+
+```{r}
+#| label: params-lab-notes
+bound_a_labs <- bound_a$bind(study_a)
+bound_b_labs <- bound_b$bind(study_b)
+
+tibble(
+  note_a = bound_a_labs$label("lab_flag")[1:2],
+  note_b = bound_b_labs$label("lab_flag")[1:2]
+)
+```
+
+## Metadata-driven construction
+
+YAML specification describes physical columns and `ksformat` names; bind data afterwards:
+
+```{r}
+#| label: vendor-from-spec
+transform_registry <- list(
+  creat_umol_to_mgdl = creat_umol_to_mgdl,
+  parse_vendor_date = parse_vendor_date
+)
+
+#' Build a vendor adapter from a YAML / list specification.
+#'
+#' @param spec List with `vendor`, `fields`, optional `params`.
+#' @param registry Named list of transform functions.
+vendor_adapter_from_spec <- function(spec, registry = transform_registry) {
+  columns <- purrr::map(spec$fields, "column")
+  formats <- purrr::compact(purrr::imap(spec$fields, function(entry, nm) {
+    out <- list()
+    if (!is.null(entry$invalue)) out$invalue <- entry$invalue
+    if (!is.null(entry$format)) out$format <- entry$format
+    if (!is.null(entry$expr)) out$expr <- entry$expr
+    if (length(out) == 0L) NULL else out
+  }))
+
+  transforms <- list()
+  for (nm in names(spec$fields)) {
+    tr_name <- spec$fields[[nm]]$transform
+    if (!is.null(tr_name) && tr_name != "identity") {
+      transforms[[nm]] <- registry[[tr_name]]
+      if (is.null(transforms[[nm]])) {
+        stop(sprintf("Unknown transform '%s'.", tr_name), call. = FALSE)
+      }
+    }
+  }
+
+  make_vendor_adapter(
+    vendor = spec$vendor,
+    columns = columns,
+    formats = formats,
+    params = as.list(spec$params %||% list()),
+    transforms = transforms
+  )
+}
+
+spec_vendor_b <- yaml::yaml.load("
+vendor: vendor_b
+params:
+  alt_threshold: 40
+fields:
+  subject_id: {column: SUBJECT}
+  treatment: {column: ARMCD, invalue: vendor_b.trt, format: trt_lbl}
+  age: {column: AGEY}
+  sex: {column: GENDER, invalue: vendor_b.sex, format: sex_lbl}
+  start_date:
+    column: START_DT
+    transform: parse_vendor_date
+    format: vendor_b.date
+  creat:
+    column: CREAT_UMOL
+    transform: creat_umol_to_mgdl
+    format: creat_disp
+  alt: {column: ALT_U}
+  lab_flag: {column: LAB_FLAG, expr: lab_note}
+")
+
+bound_b_meta <- vendor_adapter_from_spec(spec_vendor_b)$bind(study_b_subj)
+identical(summarise_demog(bound_b_meta), demog_b)
+```
+
+# When not to use Adapter
+
+- Single fixed ADaM delivery with stable names — plain `dplyr`.
+- Harmonisation already done in ETL — do not wrap the same rename again.
+- One-off renames with a single consumer — `rename()` is clearer.
+- Prefer a vendor Adapter when **several clients** or a **portfolio of
+  studies** share one logical interface.
+
+# Closing
+
+| Situation | Prefer |
+|---|---|
+| Portfolio of vendors / studies | Bound vendor Adapter + [ksformat](https://cran.r-project.org/package=ksformat) |
+| Parameterized labels / numeric display | `$label` via ksformat expression labels and patterns |
+| One-time submission harmonisation | ETL → ADaM; analyse ADaM directly |
+| Single study, stable names | `dplyr` |
+
+# Summary
+
+Clinical studies often share the same analysis meanings under different
+column names, codes, dates, and units. The Adapter pattern converts those
+vendor interfaces into one logical view without changing the analysis
+client and without permanently rewriting the source tables.
+
+In this article a vendor Adapter binds `{vendor, columns, formats, params, transforms}`
+and optional data. Analysis then uses `$raw` for
+delivery values, `$get` for transformed and decoded analysis values
+(never factors), and `$label` for `ksformat` display — including expression
+labels with apply-time parameters. The same demography, lab notes, and
+YAML-built Adapter work across Study A and Vendor B because clients ask
+only for logical fields such as `treatment` and `age`.
+
+Prefer a bound vendor Adapter plus `ksformat` when several clients or a
+portfolio of studies share one interface. Prefer ETL to ADaM, or plain
+`dplyr`, when names are already stable or the rename has a single
+consumer.
+
+# References
+
+- Gamma, E., Helm, R., Johnson, R., and Vlissides, J. (1994).
+  *Design Patterns: Elements of Reusable Object-Oriented Software*.
+  Addison-Wesley.
+- ksformat (CRAN): <https://cran.r-project.org/package=ksformat>
+- ksformat source: <https://github.com/crow16384/ksformat>

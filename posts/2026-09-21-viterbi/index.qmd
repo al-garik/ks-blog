@@ -728,7 +728,7 @@ then let $P(12) = \exp(3 \cdot 4\,Q)$. This does not work here:
 
 ```{r}
 #| label: no-ctmc-embedding
-Ql <- as.matrix(logm(P)) / 4
+Ql <- as.matrix(logm(P, method = "Eigen")) / 4
 Ql
 min(Ql[!diag(4)])
 ```
